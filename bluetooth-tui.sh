@@ -1,0 +1,264 @@
+#!/bin/bash
+# Minimal TUI bluetooth picker - j/k or arrows to move, enter to connect
+
+declare -a devices
+declare -a device_macs
+declare -a device_status
+
+PAGE_SIZE=6
+
+refresh_devices() {
+    devices=()
+    device_macs=()
+    device_status=()
+    
+    # Get paired devices
+    while IFS= read -r line; do
+        mac=$(echo "$line" | awk '{print $2}')
+        name=$(echo "$line" | cut -d' ' -f3-)
+        [[ -z "$mac" ]] && continue
+        devices+=("$name")
+        device_macs+=("$mac")
+        # Check if connected
+        if bluetoothctl info "$mac" 2>/dev/null | grep -q "Connected: yes"; then
+            device_status+=("connected")
+        else
+            device_status+=("paired")
+        fi
+    done < <(bluetoothctl devices Paired 2>/dev/null)
+    
+    # Get nearby devices (scanning results)
+    while IFS= read -r line; do
+        mac=$(echo "$line" | awk '{print $2}')
+        name=$(echo "$line" | cut -d' ' -f3-)
+        [[ -z "$mac" ]] && continue
+        # Skip if already in paired list
+        [[ " ${device_macs[*]} " =~ " $mac " ]] && continue
+        devices+=("$name")
+        device_macs+=("$mac")
+        device_status+=("nearby")
+    done < <(bluetoothctl devices 2>/dev/null)
+}
+
+refresh_devices
+
+[[ ${#devices[@]} -eq 0 ]] && devices=("No devices found") && device_macs=("") && device_status=("")
+
+selected=0
+total=${#devices[@]}
+page=0
+
+get_total_pages() {
+    [[ $total -eq 0 ]] && echo 1 && return
+    echo $(( (total + PAGE_SIZE - 1) / PAGE_SIZE ))
+}
+
+HEADER_LINES=7
+
+draw_full() {
+    printf '\e[H'
+    
+    local total_pages=$(get_total_pages)
+    echo "Bluetooth Devices"
+    echo "(j/k or ↑/↓ to move)"
+    echo "(h/l or ←/→ for prev/next page)"
+    echo "(Enter to connect/pair, Backspace to disconnect)"
+    echo "(s to scan, q or Esc to quit)"
+    echo "─────────────────────── page $((page + 1))/$total_pages ────────────────────────"
+    echo
+    
+    local start=$((page * PAGE_SIZE))
+    local end=$((start + PAGE_SIZE))
+    [[ $end -gt $total ]] && end=$total
+    
+    for ((i = start; i < end; i++)); do
+        name="${devices[$i]}"
+        status="${device_status[$i]}"
+        
+        case "$status" in
+            connected) icon="*" ;;
+            paired) icon="+" ;;
+            nearby) icon="" ;;
+            *) icon="" ;;
+        esac
+        
+        if [[ $i -eq $selected ]]; then
+            printf " > %-40s %s\e[K\n" "$name" "$icon"
+        else
+            printf "   %-40s %s\e[K\n" "$name" "$icon"
+        fi
+    done
+    
+    # Clear remaining lines if page not full
+    for ((i = end - start; i < PAGE_SIZE; i++)); do
+        printf "   \e[K\n"
+    done
+    
+    echo
+    echo "* = connected  + = paired"
+}
+
+update_selection() {
+    local old_pos=$1
+    local new_pos=$2
+    local start=$((page * PAGE_SIZE))
+    
+    # Calculate line positions (1-based, after header)
+    local old_line=$((HEADER_LINES + 1 + old_pos - start))
+    local new_line=$((HEADER_LINES + 1 + new_pos - start))
+    
+    # Clear old arrow
+    printf '\e[%d;1H' "$old_line"
+    printf "  "
+    
+    # Draw new arrow
+    printf '\e[%d;1H' "$new_line"
+    printf " >"
+    
+    # Move cursor out of the way
+    printf '\e[%d;1H' "$((HEADER_LINES + PAGE_SIZE + 3))"
+}
+
+clear
+
+connect_device() {
+    mac="${device_macs[$selected]}"
+    name="${devices[$selected]}"
+    status="${device_status[$selected]}"
+    
+    [[ -z "$mac" ]] && return
+    
+    clear
+    printf '\e[?25h'  # Show cursor for feedback
+    
+    if [[ "$status" == "nearby" ]]; then
+        echo "Pairing with: $name"
+        echo
+        bluetoothctl pair "$mac"
+        bluetoothctl trust "$mac"
+        bluetoothctl connect "$mac"
+    else
+        echo "Connecting to: $name"
+        echo
+        result=$(bluetoothctl connect "$mac" 2>&1)
+        if echo "$result" | grep -q "successful"; then
+            echo "Connected!"
+        else
+            echo "Failed to connect"
+        fi
+    fi
+    
+    echo
+    echo "Press any key to continue..."
+    read -n1
+    printf '\e[?25l'  # Hide cursor again
+    refresh_devices
+    total=${#devices[@]}
+    [[ $selected -ge $total ]] && selected=$((total - 1))
+    clear
+}
+
+disconnect_device() {
+    mac="${device_macs[$selected]}"
+    name="${devices[$selected]}"
+    
+    [[ -z "$mac" ]] && return
+    
+    clear
+    echo "Disconnecting: $name"
+    bluetoothctl disconnect "$mac"
+    echo
+    echo "Press any key to continue..."
+    read -n1
+    refresh_devices
+    total=${#devices[@]}
+    clear
+}
+
+scan_devices() {
+    clear
+    echo "Scanning for devices (5 seconds)..."
+    # Start scan
+    bluetoothctl --timeout 5 scan on 2>/dev/null
+    refresh_devices
+    total=${#devices[@]}
+    [[ $selected -ge $total ]] && selected=$((total - 1))
+    [[ $selected -lt 0 ]] && selected=0
+    clear
+}
+
+# Main loop
+stty -echo
+printf '\e[?25l'  # Hide cursor
+trap "stty echo; printf '\e[?25h'; exit" EXIT INT TERM
+
+draw_full
+prev_selected=$selected
+prev_page=$page
+
+while true; do
+    read -rsn1 key
+    
+    if [[ "$key" == $'\x1b' ]]; then
+        read -rsn2 -t 0.1 seq
+        case "$seq" in
+            '[A') key='k' ;;
+            '[B') key='j' ;;
+            '[D') key='h' ;;  # Left arrow
+            '[C') key='l' ;;  # Right arrow
+            '') key='ESC' ;;
+        esac
+    fi
+    
+    total_pages=$(get_total_pages)
+    prev_selected=$selected
+    prev_page=$page
+    
+    case "$key" in
+        j|J)
+            if [[ $total -gt 0 ]]; then
+                start=$((page * PAGE_SIZE))
+                end=$((start + PAGE_SIZE))
+                [[ $end -gt $total ]] && end=$total
+                page_count=$((end - start))
+                pos_in_page=$((selected - start))
+                # Wrap within current page only
+                pos_in_page=$(( (pos_in_page + 1) % page_count ))
+                selected=$((start + pos_in_page))
+            fi
+            ;;
+        k|K)
+            if [[ $total -gt 0 ]]; then
+                start=$((page * PAGE_SIZE))
+                end=$((start + PAGE_SIZE))
+                [[ $end -gt $total ]] && end=$total
+                page_count=$((end - start))
+                pos_in_page=$((selected - start))
+                # Wrap within current page only
+                pos_in_page=$(( (pos_in_page - 1 + page_count) % page_count ))
+                selected=$((start + pos_in_page))
+            fi
+            ;;
+        h|H)  # Prev page
+            [[ $total_pages -gt 0 ]] && ((page = (page - 1 + total_pages) % total_pages))
+            selected=$((page * PAGE_SIZE))
+            ;;
+        l|L)  # Next page
+            [[ $total_pages -gt 0 ]] && ((page = (page + 1) % total_pages))
+            selected=$((page * PAGE_SIZE))
+            ;;
+        '') connect_device; draw_full ;;  # Enter
+        $'\x7f') disconnect_device; draw_full ;;  # Backspace
+        s|S) scan_devices; draw_full ;;
+        q|Q|ESC) break ;;
+    esac
+    
+    # Only update arrow if on same page, otherwise full redraw
+    if [[ $page -eq $prev_page ]]; then
+        update_selection $prev_selected $selected
+    else
+        draw_full
+    fi
+done
+
+stty echo
