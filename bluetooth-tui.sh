@@ -7,6 +7,34 @@ declare -a device_status
 
 PAGE_SIZE=6
 
+is_mac_like_name() {
+    local name="$1"
+
+    [[ "$name" =~ ^([[:xdigit:]]{2}[:-]){5}[[:xdigit:]]{2}$ ]]
+}
+
+device_display_name() {
+    local mac="$1"
+    local advertised_name="$2"
+    local info name
+
+    # `bluetoothctl devices` can sometimes show the MAC as the device name.
+    # Prefer BlueZ's human-readable alias/name, but keep the MAC separately for
+    # pair/connect/disconnect commands.
+    info=$(bluetoothctl info "$mac" 2>/dev/null)
+    name=$(awk -F': ' '/^[[:space:]]*Alias: / { print $2; exit }' <<< "$info")
+    [[ -z "$name" ]] && name=$(awk -F': ' '/^[[:space:]]*Name: / { print $2; exit }' <<< "$info")
+
+    if [[ -z "$name" ]] || is_mac_like_name "$name"; then
+        name="$advertised_name"
+    fi
+    if [[ -z "$name" ]] || is_mac_like_name "$name"; then
+        name="Unknown Bluetooth device"
+    fi
+
+    printf '%s' "$name"
+}
+
 refresh_devices() {
     devices=()
     device_macs=()
@@ -15,8 +43,9 @@ refresh_devices() {
     # Get paired devices
     while IFS= read -r line; do
         mac=$(echo "$line" | awk '{print $2}')
-        name=$(echo "$line" | cut -d' ' -f3-)
+        advertised_name=$(echo "$line" | cut -d' ' -f3-)
         [[ -z "$mac" ]] && continue
+        name=$(device_display_name "$mac" "$advertised_name")
         devices+=("$name")
         device_macs+=("$mac")
         # Check if connected
@@ -30,10 +59,13 @@ refresh_devices() {
     # Get nearby devices (scanning results)
     while IFS= read -r line; do
         mac=$(echo "$line" | awk '{print $2}')
-        name=$(echo "$line" | cut -d' ' -f3-)
+        advertised_name=$(echo "$line" | cut -d' ' -f3-)
         [[ -z "$mac" ]] && continue
+        name=$(device_display_name "$mac" "$advertised_name")
         # Skip if already in paired list
         [[ " ${device_macs[*]} " =~ " $mac " ]] && continue
+        # Anonymous BLE advertisements often expose only a MAC-like alias.
+        [[ "$name" == "Unknown Bluetooth device" ]] && continue
         devices+=("$name")
         device_macs+=("$mac")
         device_status+=("nearby")
