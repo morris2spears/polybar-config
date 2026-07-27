@@ -4,6 +4,7 @@
 declare -a devices
 declare -a device_macs
 declare -a device_status
+declare -a device_battery
 
 PAGE_SIZE=6
 
@@ -35,10 +36,35 @@ device_display_name() {
     printf '%s' "$name"
 }
 
+device_battery_percentage() {
+    local info="$1"
+    local percentage
+
+    # BlueZ reports values such as "Battery Percentage: 0x4b (75)".
+    # Only accept the decimal value in parentheses so the hex value is never
+    # exposed in the menu. An empty result means the device/driver does not
+    # currently provide battery information.
+    percentage=$(awk '
+        /^[[:space:]]*(Battery )?Percentage:/ {
+            if (match($0, /\([0-9]+\)/)) {
+                value = substr($0, RSTART + 1, RLENGTH - 2)
+                value += 0
+                if (value >= 0 && value <= 100) {
+                    print value
+                    exit
+                }
+            }
+        }
+    ' <<< "$info")
+
+    printf '%s' "$percentage"
+}
+
 refresh_devices() {
     devices=()
     device_macs=()
     device_status=()
+    device_battery=()
     
     # Get paired devices
     while IFS= read -r line; do
@@ -48,11 +74,14 @@ refresh_devices() {
         name=$(device_display_name "$mac" "$advertised_name")
         devices+=("$name")
         device_macs+=("$mac")
-        # Check if connected
-        if bluetoothctl info "$mac" 2>/dev/null | grep -q "Connected: yes"; then
+        # Check if connected and use the same BlueZ response for battery data.
+        info=$(bluetoothctl info "$mac" 2>/dev/null)
+        if grep -q "Connected: yes" <<< "$info"; then
             device_status+=("connected")
+            device_battery+=("$(device_battery_percentage "$info")")
         else
             device_status+=("paired")
+            device_battery+=("")
         fi
     done < <(bluetoothctl devices Paired 2>/dev/null)
     
@@ -69,12 +98,13 @@ refresh_devices() {
         devices+=("$name")
         device_macs+=("$mac")
         device_status+=("nearby")
+        device_battery+=("")
     done < <(bluetoothctl devices 2>/dev/null)
 }
 
 refresh_devices
 
-[[ ${#devices[@]} -eq 0 ]] && devices=("No devices found") && device_macs=("") && device_status=("")
+[[ ${#devices[@]} -eq 0 ]] && devices=("No devices found") && device_macs=("") && device_status=("") && device_battery=("")
 
 selected=0
 total=${#devices[@]}
@@ -106,6 +136,7 @@ draw_full() {
     for ((i = start; i < end; i++)); do
         name="${devices[$i]}"
         status="${device_status[$i]}"
+        battery="${device_battery[$i]}"
         
         case "$status" in
             connected) icon="*" ;;
@@ -114,10 +145,16 @@ draw_full() {
             *) icon="" ;;
         esac
         
-        if [[ $i -eq $selected ]]; then
-            printf " > %-40s %s\e[K\n" "$name" "$icon"
+        if [[ -n "$battery" ]]; then
+            details="$icon  ${battery}%"
         else
-            printf "   %-40s %s\e[K\n" "$name" "$icon"
+            details="$icon"
+        fi
+
+        if [[ $i -eq $selected ]]; then
+            printf " > %-40s %s\e[K\n" "$name" "$details"
+        else
+            printf "   %-40s %s\e[K\n" "$name" "$details"
         fi
     done
     
